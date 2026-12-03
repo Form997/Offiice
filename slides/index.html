@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
   <meta name="theme-color" content="#173b32">
-  <meta name="description" content="HAI ĐẤT SLIDES — Trình chiếu 16:9 gọn nhẹ, kéo thả trực tiếp, trình chiếu toàn màn hình, xuất HTML/PDF, chạy 100% cục bộ ngoại tuyến.">
+  <meta name="description" content="HAI ĐẤT SLIDES — Trình chiếu 16:9 gọn nhẹ, kéo thả với đường dẫn thông minh, trình chiếu toàn màn hình, xuất PPTX/HTML/PDF, chạy 100% cục bộ ngoại tuyến.">
   <link rel="manifest" href="manifest.webmanifest">
   <link rel="stylesheet" href="style.css">
   <title>HAI ĐẤT SLIDES — Trình chiếu ngoại tuyến</title>
@@ -24,8 +24,9 @@
       <button id="redoBtn" class="icon-btn" type="button" title="Làm lại (Ctrl+Y)" aria-label="Làm lại" disabled>↷</button>
       <button id="presentBtn" class="primary" type="button" title="Trình chiếu toàn màn hình từ đầu (F5) · Shift+F5 từ slide hiện tại">▶ Trình chiếu</button>
       <div class="menu-anchor">
-        <button id="exportMenuBtn" class="quiet" type="button" aria-haspopup="menu" aria-expanded="false" title="Xuất HTML, in PDF, lưu/mở dự án">📤 Xuất &amp; Tệp</button>
+        <button id="exportMenuBtn" class="quiet" type="button" aria-haspopup="menu" aria-expanded="false" title="Xuất PPTX, HTML, in PDF, lưu/mở dự án">📤 Xuất &amp; Tệp</button>
         <div id="exportMenu" class="popover-menu" role="menu" hidden>
+          <button type="button" role="menuitem" data-export="pptx">📊 Xuất PowerPoint (.pptx)</button>
           <button type="button" role="menuitem" data-export="html">🌐 Xuất HTML trình chiếu độc lập (.html)</button>
           <button type="button" role="menuitem" data-export="pdf">🖨 In / Lưu PDF (16:9 chuẩn)</button>
           <div class="menu-sep"></div>
@@ -92,6 +93,16 @@
       </select>
       <label class="color-chip" title="Màu chữ khối đang chọn">A<input id="elTextColor" type="color" value="#f3faf6" aria-label="Màu chữ" disabled></label>
       <label class="color-chip" title="Màu nền khối đang chọn">▧<input id="elBgColor" type="color" value="#1a4f40" aria-label="Màu nền khối" disabled></label>
+      <select id="elAlignStage" aria-label="Căn khối trên slide" title="Căn vị trí khối đang chọn trên slide" disabled>
+        <option value="">⊞ Căn…</option>
+        <option value="left">⇤ Căn trái</option>
+        <option value="center-x">↔ Giữa ngang</option>
+        <option value="right">⇥ Căn phải</option>
+        <option value="top">⤒ Căn trên</option>
+        <option value="center-y">↕ Giữa dọc</option>
+        <option value="bottom">⤓ Căn dưới</option>
+        <option value="center">⌖ Chính giữa</option>
+      </select>
       <button id="elBringUpBtn" class="tool-btn" type="button" title="Đưa khối lên lớp trên" disabled>↑</button>
       <button id="elSendDownBtn" class="tool-btn" type="button" title="Đưa khối xuống lớp dưới" disabled>↓</button>
       <button id="elDeleteBtn" class="tool-btn danger" type="button" title="Xóa khối đang chọn (Delete)" disabled>✕</button>
@@ -106,12 +117,26 @@
         <option value="ocean">🌊 Đại Dương</option>
         <option value="slate">🧊 Hiện Đại</option>
       </select>
-      <select id="deckTransition" aria-label="Hiệu ứng chuyển trang" title="Hiệu ứng khi trình chiếu">
+      <select id="deckTransition" aria-label="Hiệu ứng chuyển trang mặc định" title="Hiệu ứng chuyển trang mặc định toàn bài">
         <option value="fade">✨ Mờ dần</option>
         <option value="slide">➡ Trượt ngang</option>
+        <option value="slide-up">⬆ Trượt dọc</option>
         <option value="zoom">🔍 Phóng nhẹ</option>
+        <option value="flip">🔄 Lật 3D</option>
+        <option value="wipe">🎞 Quét màn</option>
         <option value="none">⊘ Không hiệu ứng</option>
       </select>
+      <select id="slideTransition" aria-label="Hiệu ứng riêng cho slide này" title="Hiệu ứng riêng cho slide hiện tại (ghi đè mặc định)">
+        <option value="">Slide: Mặc định</option>
+        <option value="fade">Slide: Mờ dần</option>
+        <option value="slide">Slide: Trượt ngang</option>
+        <option value="slide-up">Slide: Trượt dọc</option>
+        <option value="zoom">Slide: Phóng nhẹ</option>
+        <option value="flip">Slide: Lật 3D</option>
+        <option value="wipe">Slide: Quét màn</option>
+        <option value="none">Slide: Không hiệu ứng</option>
+      </select>
+      <button id="previewTransitionBtn" class="tool-btn" type="button" title="Xem thử hiệu ứng chuyển trang của slide hiện tại">▷</button>
     </div>
   </section>
 
@@ -182,10 +207,12 @@
       <small>Ghi chú diễn giả (nhấn N để ẩn)</small>
       <p id="presentNotesText"></p>
     </aside>
+    <div id="presentProgressBar" class="present-progress"><i id="presentProgressFill"></i></div>
     <div id="presentHud" class="present-hud">
       <button id="presentPrevBtn" type="button" title="Slide trước (←)">←</button>
       <span id="presentCounter">1 / 2</span>
       <button id="presentNextBtn" type="button" title="Slide tiếp (→ / Space)">→</button>
+      <span id="presentTimer" class="present-timer" title="Thời gian thuyết trình (bấm để đặt lại)">00:00</span>
       <button id="presentNotesBtn" type="button" title="Bật/tắt ghi chú diễn giả (N)">📝</button>
       <button id="presentBlackBtn" type="button" title="Màn hình đen tạm nghỉ (B)">⬛</button>
       <button id="presentExitBtn" type="button" title="Thoát trình chiếu (Esc)">✕ Thoát</button>
@@ -208,6 +235,7 @@
       <div><kbd>Ctrl + Z / Ctrl + Y</kbd><span>Hoàn tác / Làm lại</span></div>
       <div><kbd>Ctrl + B / Ctrl + I</kbd><span>In đậm / In nghiêng khối chữ</span></div>
       <div><kbd>↑ ↓ ← → (Shift)</kbd><span>Dịch chuyển khối 2px (hoặc 10px)</span></div>
+      <div><kbd>Giữ Alt + Kéo</kbd><span>Tạm tắt bám đường dẫn thông minh</span></div>
       <div><kbd>Nhấp đúp / Enter</kbd><span>Sửa trực tiếp nội dung chữ trong khối</span></div>
       <div><kbd>Delete / Backspace</kbd><span>Xóa khối đang chọn</span></div>
       <div><kbd>PageUp / PageDown</kbd><span>Chuyển slide trước / slide sau</span></div>

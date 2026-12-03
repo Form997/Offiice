@@ -1,11 +1,12 @@
-const CACHE = 'haidat-slides-v2-studio';
+const CACHE = 'haidat-slides-v2-studio-r2';
 const FILES = [
   './',
   './index.html',
   './style.css',
   './app.js',
   './manifest.webmanifest',
-  './engine/deck.js'
+  './engine/deck.js',
+  './engine/pptx.js'
 ];
 
 self.addEventListener('install', event => {

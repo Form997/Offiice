@@ -17,13 +17,17 @@ import {
   moveSlide,
   duplicateElementInSlide,
   reorderElementInSlide,
+  alignElementInSlide,
+  getEffectiveTransition,
   snapElementPosition,
-  pushDeckHistory,
-  moveDeckHistory,
+  snapElementResize,
+  pushHistoryState,
+  stepHistoryState,
   getSlideLabel,
   renderElementMarkup,
   exportStandaloneHtml,
 } from "./engine/deck.js";
+import { exportDeckToPptx } from "./engine/pptx.js";
 
 const STORAGE_KEY = "haidat-slides-v2";
 const LEGACY_KEY = "haidat-slides";
@@ -56,12 +60,15 @@ const elItalicBtn = $("#elItalicBtn");
 const elAlign = $("#elAlign");
 const elTextColor = $("#elTextColor");
 const elBgColor = $("#elBgColor");
+const elAlignStage = $("#elAlignStage");
 const elBringUpBtn = $("#elBringUpBtn");
 const elSendDownBtn = $("#elSendDownBtn");
 const elDeleteBtn = $("#elDeleteBtn");
 
 const deckThemeSelect = $("#deckTheme");
 const deckTransitionSelect = $("#deckTransition");
+const slideTransitionSelect = $("#slideTransition");
+const previewTransitionBtn = $("#previewTransitionBtn");
 
 const thumbList = $("#thumbList");
 const slideCountBadge = $("#slideCountBadge");
@@ -94,6 +101,8 @@ const presentNotesBox = $("#presentNotesBox");
 const presentNotesText = $("#presentNotesText");
 const presentHud = $("#presentHud");
 const presentCounter = $("#presentCounter");
+const presentTimerEl = $("#presentTimer");
+const presentProgressFill = $("#presentProgressFill");
 
 const shortcutsDialog = $("#slidesShortcutsDialog");
 
@@ -110,6 +119,10 @@ let presentIndex = 0;
 let presentCoverMode = "none";
 let presentShowNotes = false;
 let hudIdleTimer = null;
+let presentStartedAt = 0;
+let presentTimerInterval = null;
+let coalesceKey = "";
+let coalesceTimer = null;
 
 function loadInitialDeck() {
   try {
@@ -134,15 +147,50 @@ function saveDeck(statusText = "Đã lưu cục bộ") {
   }
 }
 
-function snapshot() {
-  pushDeckHistory(undoStack, deck);
+function snapshot(label = "Thay đổi") {
+  coalesceKey = "";
+  clearTimeout(coalesceTimer);
+  pushHistoryState(undoStack, {
+    deck,
+    activeSlideIndex,
+    selectedElementId,
+    label,
+  });
   redoStack = [];
   updateHistoryButtons();
+}
+
+/**
+ * Coalesce continuous edits (color picker drag, title/notes typing, rapid arrow nudges)
+ * so one user gesture produces a single clean Undo entry.
+ */
+function snapshotCoalesced(key, label, windowMs = 900) {
+  if (coalesceKey !== key) {
+    pushHistoryState(undoStack, {
+      deck,
+      activeSlideIndex,
+      selectedElementId,
+      label,
+    });
+    redoStack = [];
+    updateHistoryButtons();
+    coalesceKey = key;
+  }
+  clearTimeout(coalesceTimer);
+  coalesceTimer = setTimeout(() => { coalesceKey = ""; }, windowMs);
 }
 
 function updateHistoryButtons() {
   undoBtn.disabled = undoStack.length === 0;
   redoBtn.disabled = redoStack.length === 0;
+  const lastUndo = undoStack.at(-1);
+  const lastRedo = redoStack.at(-1);
+  undoBtn.title = lastUndo
+    ? `Hoàn tác: ${lastUndo.label} (Ctrl+Z) [${undoStack.length}]`
+    : "Hoàn tác (Ctrl+Z)";
+  redoBtn.title = lastRedo
+    ? `Làm lại: ${lastRedo.label} (Ctrl+Y) [${redoStack.length}]`
+    : "Làm lại (Ctrl+Y)";
 }
 
 function activeSlide() {
@@ -207,6 +255,7 @@ function syncElementToolbar() {
   elAlign.disabled = !isTextLike;
   elTextColor.disabled = !isTextLike;
   elBgColor.disabled = !(isTextLike && el.shape !== "line");
+  elAlignStage.disabled = !hasEl;
   elBringUpBtn.disabled = !hasEl;
   elSendDownBtn.disabled = !hasEl;
   elDeleteBtn.disabled = !hasEl;
@@ -494,6 +543,7 @@ function renderCanvas() {
   deckTitleEl.value = deck.title;
   deckThemeSelect.value = deck.theme;
   deckTransitionSelect.value = deck.transition;
+  slideTransitionSelect.value = slide.transition || "";
   speakerNotes.value = slide.notes || "";
   slidePositionLabel.textContent = `Slide ${activeSlideIndex + 1} / ${deck.slides.length}`;
   delSlideBtn.disabled = deck.slides.length <= 1;
@@ -551,9 +601,27 @@ slideCanvas.addEventListener("pointerdown", e => {
   try { slideCanvas.setPointerCapture(e.pointerId); } catch {}
 });
 
+function applySnapGuides(guideX, guideY) {
+  if (guideX) {
+    snapGuideV.style.left = guideX.pos + "px";
+    snapGuideV.className = "snap-guide snap-v kind-" + guideX.kind;
+    snapGuideV.hidden = false;
+  } else {
+    snapGuideV.hidden = true;
+  }
+  if (guideY) {
+    snapGuideH.style.top = guideY.pos + "px";
+    snapGuideH.className = "snap-guide snap-h kind-" + guideY.kind;
+    snapGuideH.hidden = false;
+  } else {
+    snapGuideH.hidden = true;
+  }
+}
+
 slideCanvas.addEventListener("pointermove", e => {
   if (!interaction || e.pointerId !== interaction.pointerId) return;
-  const el = activeSlide().elements.find(item => item.id === interaction.elId);
+  const slide = activeSlide();
+  const el = slide.elements.find(item => item.id === interaction.elId);
   if (!el) return;
 
   const dx = (e.clientX - interaction.startX) / stageScale;
@@ -562,12 +630,14 @@ slideCanvas.addEventListener("pointermove", e => {
   interaction.moved = true;
 
   const o = interaction.orig;
+  const others = slide.elements.filter(item => item.id !== el.id);
+  const snapThresh = e.altKey ? 0 : 8;
+
   if (interaction.mode === "move") {
-    const snapped = snapElementPosition(o.x + dx, o.y + dy, el.w, el.h, e.altKey ? 0 : 8);
+    const snapped = snapElementPosition(o.x + dx, o.y + dy, el.w, el.h, snapThresh, others);
     el.x = snapped.x;
     el.y = snapped.y;
-    snapGuideV.hidden = !snapped.snapX;
-    snapGuideH.hidden = !snapped.snapY;
+    applySnapGuides(snapped.guideX, snapped.guideY);
   } else {
     const dir = interaction.dir;
     const minW = el.type === "table" ? 160 : 40;
@@ -585,7 +655,9 @@ slideCanvas.addEventListener("pointermove", e => {
       ny = clamp(Math.round(o.y + dy), 0, bottom - minH);
       nh = bottom - ny;
     }
-    el.x = nx; el.y = ny; el.w = nw; el.h = nh;
+    const snapped = snapElementResize({ x: nx, y: ny, w: nw, h: nh }, dir, snapThresh, others, minW, minH);
+    el.x = snapped.x; el.y = snapped.y; el.w = snapped.w; el.h = snapped.h;
+    applySnapGuides(snapped.guideX, snapped.guideY);
   }
 
   const domEl = slideCanvas.querySelector(`[data-el-id="${el.id}"]`);
@@ -595,17 +667,21 @@ slideCanvas.addEventListener("pointermove", e => {
     domEl.style.width = el.w + "px";
     domEl.style.height = el.h + "px";
   }
-  setStatus(`${Math.round(el.x)}, ${Math.round(el.y)} · ${Math.round(el.w)}×${Math.round(el.h)} px`);
+  setStatus(`${Math.round(el.x)}, ${Math.round(el.y)} · ${Math.round(el.w)}×${Math.round(el.h)} px${e.altKey ? " (tắt bám)" : ""}`);
 });
 
 function finishPointerInteraction(e) {
   if (!interaction || (e.pointerId !== undefined && e.pointerId !== interaction.pointerId)) return;
   const done = interaction;
   interaction = null;
-  snapGuideV.hidden = true;
-  snapGuideH.hidden = true;
+  applySnapGuides(null, null);
   if (done.moved) {
-    pushDeckHistory(undoStack, done.beforeDeck);
+    pushHistoryState(undoStack, {
+      deck: done.beforeDeck,
+      activeSlideIndex,
+      selectedElementId: done.elId,
+      label: done.mode === "move" ? "Di chuyển khối" : "Đổi kích thước khối",
+    });
     redoStack = [];
     updateHistoryButtons();
     saveDeck();
@@ -755,29 +831,72 @@ function readAndCompressImage(file) {
   });
 }
 
+function alignSelectedElement(alignment) {
+  const el = selectedElement();
+  if (!el) return;
+  const copy = cloneDeck(deck);
+  if (!alignElementInSlide(activeSlide(), el.id, alignment)) return;
+  pushHistoryState(undoStack, {
+    deck: copy,
+    activeSlideIndex,
+    selectedElementId: el.id,
+    label: "Căn vị trí khối",
+  });
+  redoStack = [];
+  updateHistoryButtons();
+  saveDeck();
+  renderAll();
+  setStatus(`Đã căn vị trí khối (${Math.round(el.x)}, ${Math.round(el.y)})`);
+}
+
+function previewCurrentTransition() {
+  const trans = getEffectiveTransition(deck, activeSlide());
+  slideCanvas.classList.remove("anim-fade", "anim-slide", "anim-slide-up", "anim-zoom", "anim-flip", "anim-wipe", "anim-rev");
+  if (trans === "none") {
+    setStatus("Slide hiện tại đang tắt hiệu ứng chuyển trang");
+    return;
+  }
+  void slideCanvas.offsetWidth;
+  slideCanvas.classList.add("anim-" + trans);
+  setStatus(`Đang xem thử hiệu ứng: ${trans}`);
+}
+
 // ---------- Toolbar Listeners ----------
 deckTitleEl.addEventListener("input", () => {
+  snapshotCoalesced("deck-title", "Đổi tên bài trình chiếu");
   deck.title = deckTitleEl.value.trim() || "Bài trình chiếu chưa đặt tên";
   saveDeck();
 });
 
 undoBtn.addEventListener("click", () => {
   finishInlineEdit();
-  const prev = moveDeckHistory(undoStack, redoStack, deck);
+  coalesceKey = "";
+  const prev = stepHistoryState(undoStack, redoStack, {
+    deck,
+    activeSlideIndex,
+    selectedElementId,
+  });
   if (!prev) return;
-  deck = prev;
-  selectedElementId = null;
-  saveDeck("Đã hoàn tác");
+  deck = prev.deck;
+  activeSlideIndex = prev.activeSlideIndex;
+  selectedElementId = prev.selectedElementId;
+  saveDeck(`Đã hoàn tác: ${prev.label}`);
   renderAll();
 });
 
 redoBtn.addEventListener("click", () => {
   finishInlineEdit();
-  const next = moveDeckHistory(redoStack, undoStack, deck);
+  coalesceKey = "";
+  const next = stepHistoryState(redoStack, undoStack, {
+    deck,
+    activeSlideIndex,
+    selectedElementId,
+  });
   if (!next) return;
-  deck = next;
-  selectedElementId = null;
-  saveDeck("Đã làm lại");
+  deck = next.deck;
+  activeSlideIndex = next.activeSlideIndex;
+  selectedElementId = next.selectedElementId;
+  saveDeck(`Đã làm lại: ${next.label}`);
   renderAll();
 });
 
@@ -839,8 +958,27 @@ elItalicBtn.addEventListener("click", () => {
   if (el) updateSelectedElement({ italic: !el.italic });
 });
 elAlign.addEventListener("change", () => updateSelectedElement({ align: elAlign.value }));
-elTextColor.addEventListener("input", () => updateSelectedElement({ color: elTextColor.value }));
-elBgColor.addEventListener("input", () => updateSelectedElement({ bg: elBgColor.value }));
+elTextColor.addEventListener("input", () => {
+  const el = selectedElement();
+  if (!el) return;
+  snapshotCoalesced("text-color-" + el.id, "Đổi màu chữ", 700);
+  el.color = elTextColor.value;
+  saveDeck();
+  renderAll();
+});
+elBgColor.addEventListener("input", () => {
+  const el = selectedElement();
+  if (!el) return;
+  snapshotCoalesced("bg-color-" + el.id, "Đổi màu nền khối", 700);
+  el.bg = elBgColor.value;
+  saveDeck();
+  renderAll();
+});
+elAlignStage.addEventListener("change", () => {
+  const val = elAlignStage.value;
+  elAlignStage.value = "";
+  if (val) alignSelectedElement(val);
+});
 elBringUpBtn.addEventListener("click", () => reorderSelectedElement("up"));
 elSendDownBtn.addEventListener("click", () => reorderSelectedElement("down"));
 elDeleteBtn.addEventListener("click", deleteSelectedElement);
@@ -877,15 +1015,24 @@ $("#tblDelColBtn").addEventListener("click", () => {
 });
 
 deckThemeSelect.addEventListener("change", () => {
-  snapshot();
+  snapshot("Đổi chủ đề màu sắc");
   deck.theme = deckThemeSelect.value;
   saveDeck();
   renderAll();
 });
 deckTransitionSelect.addEventListener("change", () => {
+  snapshot("Đổi hiệu ứng mặc định");
   deck.transition = deckTransitionSelect.value;
   saveDeck();
+  previewCurrentTransition();
 });
+slideTransitionSelect.addEventListener("change", () => {
+  snapshot("Đổi hiệu ứng riêng của slide");
+  activeSlide().transition = slideTransitionSelect.value;
+  saveDeck();
+  previewCurrentTransition();
+});
+previewTransitionBtn.addEventListener("click", previewCurrentTransition);
 
 // Speaker notes drawer toggle
 function setNotesOpen(open) {
@@ -897,6 +1044,7 @@ function setNotesOpen(open) {
 toggleNotesBtn.addEventListener("click", () => setNotesOpen(notesDrawer.hidden));
 closeNotesBtn.addEventListener("click", () => setNotesOpen(false));
 speakerNotes.addEventListener("input", () => {
+  snapshotCoalesced("notes-" + activeSlide().id, "Sửa ghi chú diễn giả", 1000);
   activeSlide().notes = speakerNotes.value;
   saveDeck();
 });
@@ -973,7 +1121,18 @@ exportMenu.addEventListener("click", e => {
   closeExportMenu();
   finishInlineEdit();
   const action = btn.dataset.export;
-  if (action === "html") {
+  if (action === "pptx") {
+    try {
+      const pptxBytes = exportDeckToPptx(deck);
+      downloadBlob(
+        new Blob([pptxBytes], { type: "application/vnd.openxmlformats-officedocument.presentationml.presentation" }),
+        safeFileSlug() + ".pptx"
+      );
+      setStatus(`Đã xuất tệp PowerPoint (.pptx) gồm ${deck.slides.length} slide`);
+    } catch (err) {
+      setStatus("Không thể xuất .pptx: " + (err?.message || "Lỗi không xác định"));
+    }
+  } else if (action === "html") {
     const html = exportStandaloneHtml(deck);
     downloadBlob(new Blob([html], { type: "text/html;charset=utf-8" }), safeFileSlug() + ".html");
     setStatus("Đã xuất tệp HTML trình chiếu độc lập (.html)");
@@ -1066,8 +1225,12 @@ function openCanvasContextMenu(e) {
       { sep: true },
       { label: "⬆ Đưa lên trên cùng", action: () => reorderSelectedElement("front") },
       { label: "⬇ Đưa xuống dưới cùng", action: () => reorderSelectedElement("back") },
-      { label: "↔ Căn giữa ngang", action: () => el && updateSelectedElement({ x: Math.round((SLIDE_WIDTH - el.w) / 2) }) },
-      { label: "↕ Căn giữa dọc", action: () => el && updateSelectedElement({ y: Math.round((SLIDE_HEIGHT - el.h) / 2) }) },
+      { sep: true },
+      { label: "⇤ Căn trái slide", action: () => alignSelectedElement("left") },
+      { label: "↔ Căn giữa ngang", action: () => alignSelectedElement("center-x") },
+      { label: "⇥ Căn phải slide", action: () => alignSelectedElement("right") },
+      { label: "↕ Căn giữa dọc", action: () => alignSelectedElement("center-y") },
+      { label: "⌖ Căn chính giữa slide", action: () => alignSelectedElement("center") },
       { sep: true },
       { label: "✕ Xóa khối", shortcut: "Del", danger: true, action: deleteSelectedElement }
     );
@@ -1114,17 +1277,30 @@ function fitPresentStage() {
   presentStageHost.style.transform = `scale(${s})`;
 }
 
-function renderPresentSlide() {
+function updatePresentTimerDisplay() {
+  if (!presentTimerEl) return;
+  const elapsedSec = Math.max(0, Math.floor((Date.now() - presentStartedAt) / 1000));
+  const mm = String(Math.floor(elapsedSec / 60)).padStart(2, "0");
+  const ss = String(elapsedSec % 60).padStart(2, "0");
+  presentTimerEl.textContent = `${mm}:${ss}`;
+}
+
+function renderPresentSlide(reverse = false) {
   const slide = deck.slides[presentIndex];
   const theme = getTheme(deck.theme);
+  const trans = getEffectiveTransition(deck, slide);
   presentStageHost.className = "present-stage-host";
   presentStageHost.style.background = slide.bg || theme.bgGradient;
   presentStageHost.innerHTML = slide.elements.map(el => renderElementMarkup(el, theme)).join("");
-  if (deck.transition !== "none") {
+  if (trans !== "none") {
     void presentStageHost.offsetWidth;
-    presentStageHost.classList.add("anim-" + deck.transition);
+    presentStageHost.classList.add("anim-" + trans);
+    if (reverse) presentStageHost.classList.add("anim-rev");
   }
   presentCounter.textContent = `${presentIndex + 1} / ${deck.slides.length}`;
+  if (presentProgressFill) {
+    presentProgressFill.style.width = ((presentIndex + 1) / Math.max(1, deck.slides.length) * 100) + "%";
+  }
   presentNotesText.textContent = slide.notes?.trim() || "(Slide này chưa có ghi chú diễn giả.)";
   presentNotesBox.hidden = !presentShowNotes;
   fitPresentStage();
@@ -1151,7 +1327,11 @@ function startPresentation(startIdx = 0) {
   presentCoverMode = "none";
   presentScreenCover.hidden = true;
   presentOverlay.hidden = false;
-  renderPresentSlide();
+  presentStartedAt = Date.now();
+  updatePresentTimerDisplay();
+  clearInterval(presentTimerInterval);
+  presentTimerInterval = setInterval(updatePresentTimerDisplay, 1000);
+  renderPresentSlide(false);
   bumpHudActivity();
   if (presentOverlay.requestFullscreen) {
     presentOverlay.requestFullscreen().catch(() => {});
@@ -1165,6 +1345,8 @@ function exitPresentation() {
   presentScreenCover.hidden = true;
   presentCoverMode = "none";
   clearTimeout(hudIdleTimer);
+  clearInterval(presentTimerInterval);
+  presentTimerInterval = null;
   if (document.fullscreenElement) {
     document.exitFullscreen?.().catch(() => {});
   }
@@ -1173,8 +1355,9 @@ function exitPresentation() {
 function movePresent(delta) {
   const next = clamp(presentIndex + delta, 0, deck.slides.length - 1);
   if (next !== presentIndex) {
+    const rev = next < presentIndex;
     presentIndex = next;
-    renderPresentSlide();
+    renderPresentSlide(rev);
   }
   bumpHudActivity();
 }
@@ -1182,6 +1365,11 @@ function movePresent(delta) {
 presentBtn.addEventListener("click", () => startPresentation(0));
 $("#presentPrevBtn").addEventListener("click", e => { e.stopPropagation(); movePresent(-1); });
 $("#presentNextBtn").addEventListener("click", e => { e.stopPropagation(); movePresent(1); });
+presentTimerEl?.addEventListener("click", e => {
+  e.stopPropagation();
+  presentStartedAt = Date.now();
+  updatePresentTimerDisplay();
+});
 $("#presentNotesBtn").addEventListener("click", e => { e.stopPropagation(); presentShowNotes = !presentShowNotes; presentNotesBox.hidden = !presentShowNotes; });
 $("#presentBlackBtn").addEventListener("click", e => { e.stopPropagation(); setPresentCover("black"); });
 $("#presentExitBtn").addEventListener("click", e => { e.stopPropagation(); exitPresentation(); });
@@ -1287,7 +1475,7 @@ window.addEventListener("keydown", e => {
   if (["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"].includes(e.key)) {
     e.preventDefault();
     const step = e.shiftKey ? 10 : 2;
-    snapshot();
+    snapshotCoalesced("nudge-" + el.id, "Dịch chuyển khối", 600);
     if (e.key === "ArrowUp") el.y = clamp(el.y - step, 0, SLIDE_HEIGHT - el.h);
     if (e.key === "ArrowDown") el.y = clamp(el.y + step, 0, SLIDE_HEIGHT - el.h);
     if (e.key === "ArrowLeft") el.x = clamp(el.x - step, 0, SLIDE_WIDTH - el.w);

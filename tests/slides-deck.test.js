@@ -116,3 +116,126 @@ test('HAI DAT SLIDES engine: elements, snap guides, z-order, undo/redo & safe st
   assert.ok(html.includes(tinyPng));
   assert.ok(html.includes('@media print'));
 });
+
+test('HAI DAT SLIDES engine: smart object snap, resize snap, stage alignment, rich history & per-slide transitions', async () => {
+  const {
+    SLIDE_TRANSITIONS,
+    SLIDE_MARGIN_X,
+    SLIDE_MARGIN_Y,
+    createDefaultDeck,
+    createTextElement,
+    snapElementPosition,
+    snapElementResize,
+    alignElementInSlide,
+    pushHistoryState,
+    stepHistoryState,
+    getEffectiveTransition,
+    exportStandaloneHtml,
+  } = await import('../slides/engine/deck.js');
+
+  for (const t of ['none', 'fade', 'slide', 'slide-up', 'zoom', 'flip', 'wipe']) {
+    assert.ok(SLIDE_TRANSITIONS.includes(t));
+  }
+
+  const deck = createDefaultDeck();
+  deck.transition = 'fade';
+  deck.slides[1].transition = 'flip';
+  assert.equal(getEffectiveTransition(deck, deck.slides[0]), 'fade');
+  assert.equal(getEffectiveTransition(deck, deck.slides[1]), 'flip');
+
+  const html = exportStandaloneHtml(deck);
+  assert.ok(html.includes('data-trans="fade"'));
+  assert.ok(html.includes('data-trans="flip"'));
+
+  // Smart object-to-object snapping (aligning left edge to sibling's x=200)
+  const sibling = createTextElement({ x: 200, y: 120, w: 300, h: 80 });
+  const snappedObj = snapElementPosition(205, 117, 180, 60, 8, [sibling]);
+  assert.equal(snappedObj.x, 200);
+  assert.equal(snappedObj.y, 120);
+  assert.equal(snappedObj.guideX.kind, 'object');
+  assert.equal(snappedObj.guideY.kind, 'object');
+
+  // Smart resize edge snapping (east edge snaps to sibling's right edge 500)
+  const resized = snapElementResize({ x: 100, y: 100, w: 396, h: 80 }, 'e', 8, [sibling]);
+  assert.equal(resized.x + resized.w, 500);
+  assert.equal(resized.guideX.pos, 500);
+
+  // Stage alignment helpers
+  const slide = deck.slides[0];
+  const box = createTextElement({ x: 300, y: 200, w: 200, h: 100 });
+  slide.elements.push(box);
+  assert.equal(alignElementInSlide(slide, box.id, 'left'), true);
+  assert.equal(box.x, SLIDE_MARGIN_X);
+  assert.equal(alignElementInSlide(slide, box.id, 'top'), true);
+  assert.equal(box.y, SLIDE_MARGIN_Y);
+  assert.equal(alignElementInSlide(slide, box.id, 'center'), true);
+  assert.equal(box.x, 380);
+  assert.equal(box.y, 220);
+
+  // Rich Undo/Redo history preserves activeSlideIndex, selectedElementId & action label
+  const undo = [], redo = [];
+  assert.equal(pushHistoryState(undo, {
+    deck,
+    activeSlideIndex: 0,
+    selectedElementId: box.id,
+    label: 'Di chuyển khối',
+  }), true);
+  const nextDeck = createDefaultDeck();
+  nextDeck.title = 'Sau khi sửa';
+  const undone = stepHistoryState(undo, redo, {
+    deck: nextDeck,
+    activeSlideIndex: 1,
+    selectedElementId: null,
+  });
+  assert.equal(undone.deck.title, deck.title);
+  assert.equal(undone.activeSlideIndex, 0);
+  assert.equal(undone.selectedElementId, box.id);
+  assert.equal(undone.label, 'Di chuyển khối');
+  assert.equal(redo.length, 1);
+});
+
+test('HAI DAT SLIDES PPTX exporter: valid OOXML ZIP with slides, shapes, tables, images, notes & transitions', async () => {
+  const {
+    createDefaultDeck,
+    createTextElement,
+    createShapeElement,
+    createImageElement,
+    createTableElement,
+  } = await import('../slides/engine/deck.js');
+  const { exportDeckToPptx, parseCssColor } = await import('../slides/engine/pptx.js');
+
+  assert.deepEqual(parseCssColor('#123b31'), { hex: '123B31', alpha: 100000 });
+  assert.deepEqual(parseCssColor('rgba(255, 255, 255, 0.5)'), { hex: 'FFFFFF', alpha: 50000 });
+  assert.equal(parseCssColor('transparent'), null);
+
+  const deck = createDefaultDeck();
+  deck.title = 'Báo cáo & Kế hoạch <2026>';
+  deck.transition = 'wipe';
+  const tinyPng = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+  deck.slides[0].elements.push(
+    createTextElement({ text: 'Dòng 1 & Dòng 2', bold: true, italic: true }),
+    createShapeElement({ shape: 'pill', text: 'Điểm nhấn' }),
+    createImageElement(tinyPng, { alt: 'Logo' }),
+    createTableElement({ rows: 2, cols: 2, data: [['Chỉ tiêu', 'Giá trị'], ['Doanh thu', '120 tỷ']] }),
+  );
+
+  const bytes = exportDeckToPptx(deck);
+  assert.ok(bytes instanceof Uint8Array);
+  assert.ok(bytes.length > 2000);
+  // ZIP local file header magic PK\x03\x04
+  assert.equal(bytes[0], 0x50);
+  assert.equal(bytes[1], 0x4b);
+  assert.equal(bytes[2], 0x03);
+  assert.equal(bytes[3], 0x04);
+
+  const text = new TextDecoder('utf-8', { fatal: false }).decode(bytes);
+  assert.ok(text.includes('[Content_Types].xml'));
+  assert.ok(text.includes('ppt/presentation.xml'));
+  assert.ok(text.includes('ppt/slides/slide1.xml'));
+  assert.ok(text.includes('ppt/slides/slide2.xml'));
+  assert.ok(text.includes('ppt/media/image1.png'));
+  assert.ok(text.includes('ppt/notesSlides/notesSlide1.xml'));
+  assert.ok(text.includes('<p:wipe dir="l"/>'));
+  assert.ok(text.includes('Báo cáo &amp; Kế hoạch &lt;2026&gt;'));
+  assert.ok(text.includes('120 tỷ'));
+});

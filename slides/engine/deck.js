@@ -93,8 +93,10 @@ export const SLIDE_THEMES = Object.freeze({
   },
 });
 
-export const SLIDE_TRANSITIONS = Object.freeze(["none", "fade", "slide", "zoom"]);
+export const SLIDE_TRANSITIONS = Object.freeze(["none", "fade", "slide", "slide-up", "zoom", "flip", "wipe"]);
 export const SLIDE_LAYOUTS = Object.freeze(["title", "content", "two-column", "blank"]);
+export const SLIDE_MARGIN_X = 48;
+export const SLIDE_MARGIN_Y = 36;
 
 let _uidSeq = 0;
 export function makeId(prefix = "el") {
@@ -214,15 +216,17 @@ export function createSlide(layout = "content", opts = {}) {
   const id = opts.id || makeId("sld");
   const notes = String(opts.notes ?? "");
   const bg = typeof opts.bg === "string" ? opts.bg : "";
+  const transition = SLIDE_TRANSITIONS.includes(opts.transition) ? opts.transition : "";
 
   if (layout === "blank") {
-    return { id, layout: "blank", bg, notes, elements: [] };
+    return { id, layout: "blank", bg, transition, notes, elements: [] };
   }
   if (layout === "title") {
     return {
       id,
       layout: "title",
       bg,
+      transition,
       notes,
       elements: [
         createShapeElement({
@@ -262,6 +266,7 @@ export function createSlide(layout = "content", opts = {}) {
       id,
       layout: "two-column",
       bg,
+      transition,
       notes,
       elements: [
         createTextElement({
@@ -316,6 +321,7 @@ export function createSlide(layout = "content", opts = {}) {
     id,
     layout: "content",
     bg,
+    transition,
     notes,
     elements: [
       createTextElement({
@@ -408,6 +414,7 @@ export function normalizeDeck(input) {
     id: typeof s?.id === "string" && s.id ? s.id : makeId("sld"),
     layout: SLIDE_LAYOUTS.includes(s?.layout) ? s.layout : "content",
     bg: typeof s?.bg === "string" ? s.bg : "",
+    transition: SLIDE_TRANSITIONS.includes(s?.transition) ? s.transition : "",
     notes: String(s?.notes ?? ""),
     elements: Array.isArray(s?.elements) ? s.elements.map(normalizeElement).filter(Boolean) : [],
   }));
@@ -491,19 +498,185 @@ export function reorderElementInSlide(slide, elementId, direction) {
   return false;
 }
 
+export function getEffectiveTransition(deck, slide) {
+  if (slide && SLIDE_TRANSITIONS.includes(slide.transition)) return slide.transition;
+  return SLIDE_TRANSITIONS.includes(deck?.transition) ? deck.transition : "fade";
+}
+
+function collectSnapTargets(otherElements = []) {
+  const xTargets = [
+    { pos: SLIDE_WIDTH / 2, kind: "center", priority: 0 },
+    { pos: SLIDE_MARGIN_X, kind: "margin", priority: 1 },
+    { pos: SLIDE_WIDTH - SLIDE_MARGIN_X, kind: "margin", priority: 1 },
+    { pos: 0, kind: "edge", priority: 2 },
+    { pos: SLIDE_WIDTH, kind: "edge", priority: 2 },
+  ];
+  const yTargets = [
+    { pos: SLIDE_HEIGHT / 2, kind: "center", priority: 0 },
+    { pos: SLIDE_MARGIN_Y, kind: "margin", priority: 1 },
+    { pos: SLIDE_HEIGHT - SLIDE_MARGIN_Y, kind: "margin", priority: 1 },
+    { pos: 0, kind: "edge", priority: 2 },
+    { pos: SLIDE_HEIGHT, kind: "edge", priority: 2 },
+  ];
+
+  for (const el of otherElements) {
+    if (!el || typeof el.x !== "number") continue;
+    xTargets.push(
+      { pos: el.x, kind: "object", priority: 1 },
+      { pos: el.x + el.w / 2, kind: "object", priority: 1 },
+      { pos: el.x + el.w, kind: "object", priority: 1 },
+    );
+    yTargets.push(
+      { pos: el.y, kind: "object", priority: 1 },
+      { pos: el.y + el.h / 2, kind: "object", priority: 1 },
+      { pos: el.y + el.h, kind: "object", priority: 1 },
+    );
+  }
+  return { xTargets, yTargets };
+}
+
 /**
- * Snap dragged element x/y gently to slide center lines (within threshold px).
+ * Smart snap dragged element x/y to slide center, safe margins, edges, and sibling elements.
+ * Backward-compatible with 5-arg calls: snapElementPosition(x, y, w, h, threshold).
  */
-export function snapElementPosition(x, y, w, h, threshold = 8) {
+export function snapElementPosition(x, y, w, h, threshold = 8, otherElements = []) {
   let nx = clamp(Math.round(x), 0, Math.max(0, SLIDE_WIDTH - w));
   let ny = clamp(Math.round(y), 0, Math.max(0, SLIDE_HEIGHT - h));
-  let snapX = false;
-  let snapY = false;
-  const centerX = SLIDE_WIDTH / 2 - w / 2;
-  const centerY = SLIDE_HEIGHT / 2 - h / 2;
-  if (Math.abs(nx - centerX) <= threshold) { nx = Math.round(centerX); snapX = true; }
-  if (Math.abs(ny - centerY) <= threshold) { ny = Math.round(centerY); snapY = true; }
-  return { x: nx, y: ny, snapX, snapY };
+  let guideX = null;
+  let guideY = null;
+
+  if (threshold > 0) {
+    const { xTargets, yTargets } = collectSnapTargets(otherElements);
+    const xAnchors = [0, w / 2, w];
+    const yAnchors = [0, h / 2, h];
+
+    let bestX = null;
+    for (const t of xTargets) {
+      for (const offset of xAnchors) {
+        const candidateX = t.pos - offset;
+        if (candidateX < 0 || candidateX > SLIDE_WIDTH - w) continue;
+        const dist = Math.abs(nx - candidateX);
+        if (dist <= threshold) {
+          if (!bestX || dist < bestX.dist || (dist === bestX.dist && t.priority < bestX.priority)) {
+            bestX = { val: Math.round(candidateX), pos: Math.round(t.pos), kind: t.kind, dist, priority: t.priority };
+          }
+        }
+      }
+    }
+    if (bestX) {
+      nx = clamp(bestX.val, 0, Math.max(0, SLIDE_WIDTH - w));
+      guideX = { pos: bestX.pos, kind: bestX.kind };
+    }
+
+    let bestY = null;
+    for (const t of yTargets) {
+      for (const offset of yAnchors) {
+        const candidateY = t.pos - offset;
+        if (candidateY < 0 || candidateY > SLIDE_HEIGHT - h) continue;
+        const dist = Math.abs(ny - candidateY);
+        if (dist <= threshold) {
+          if (!bestY || dist < bestY.dist || (dist === bestY.dist && t.priority < bestY.priority)) {
+            bestY = { val: Math.round(candidateY), pos: Math.round(t.pos), kind: t.kind, dist, priority: t.priority };
+          }
+        }
+      }
+    }
+    if (bestY) {
+      ny = clamp(bestY.val, 0, Math.max(0, SLIDE_HEIGHT - h));
+      guideY = { pos: bestY.pos, kind: bestY.kind };
+    }
+  }
+
+  return {
+    x: nx,
+    y: ny,
+    snapX: Boolean(guideX),
+    snapY: Boolean(guideY),
+    guideX,
+    guideY,
+  };
+}
+
+/**
+ * Smart snap active edge(s) during 8-handle element resizing.
+ */
+export function snapElementResize(rect, dir, threshold = 8, otherElements = [], minW = 40, minH = 28) {
+  let { x, y, w, h } = rect;
+  let guideX = null;
+  let guideY = null;
+
+  if (threshold > 0) {
+    const { xTargets, yTargets } = collectSnapTargets(otherElements);
+
+    const findBest = (val, targets) => {
+      let best = null;
+      for (const t of targets) {
+        const dist = Math.abs(val - t.pos);
+        if (dist <= threshold) {
+          if (!best || dist < best.dist || (dist === best.dist && t.priority < best.priority)) {
+            best = { pos: Math.round(t.pos), kind: t.kind, dist, priority: t.priority };
+          }
+        }
+      }
+      return best;
+    };
+
+    if (dir.includes("e")) {
+      const right = x + w;
+      const b = findBest(right, xTargets);
+      if (b && b.pos - x >= minW && b.pos <= SLIDE_WIDTH) {
+        w = b.pos - x;
+        guideX = { pos: b.pos, kind: b.kind };
+      }
+    } else if (dir.includes("w")) {
+      const right = x + w;
+      const b = findBest(x, xTargets);
+      if (b && right - b.pos >= minW && b.pos >= 0) {
+        x = b.pos;
+        w = right - x;
+        guideX = { pos: b.pos, kind: b.kind };
+      }
+    }
+
+    if (dir.includes("s")) {
+      const bottom = y + h;
+      const b = findBest(bottom, yTargets);
+      if (b && b.pos - y >= minH && b.pos <= SLIDE_HEIGHT) {
+        h = b.pos - y;
+        guideY = { pos: b.pos, kind: b.kind };
+      }
+    } else if (dir.includes("n")) {
+      const bottom = y + h;
+      const b = findBest(y, yTargets);
+      if (b && bottom - b.pos >= minH && b.pos >= 0) {
+        y = b.pos;
+        h = bottom - y;
+        guideY = { pos: b.pos, kind: b.kind };
+      }
+    }
+  }
+
+  return { x, y, w, h, guideX, guideY };
+}
+
+/**
+ * Align an element relative to the 16:9 slide stage (safe margins or exact center).
+ */
+export function alignElementInSlide(slide, elementId, alignment) {
+  const el = slide?.elements?.find(e => e.id === elementId);
+  if (!el) return false;
+  const prevX = el.x, prevY = el.y;
+  if (alignment === "left") el.x = clamp(SLIDE_MARGIN_X, 0, Math.max(0, SLIDE_WIDTH - el.w));
+  else if (alignment === "center-x") el.x = Math.round((SLIDE_WIDTH - el.w) / 2);
+  else if (alignment === "right") el.x = clamp(SLIDE_WIDTH - SLIDE_MARGIN_X - el.w, 0, Math.max(0, SLIDE_WIDTH - el.w));
+  else if (alignment === "top") el.y = clamp(SLIDE_MARGIN_Y, 0, Math.max(0, SLIDE_HEIGHT - el.h));
+  else if (alignment === "center-y") el.y = Math.round((SLIDE_HEIGHT - el.h) / 2);
+  else if (alignment === "bottom") el.y = clamp(SLIDE_HEIGHT - SLIDE_MARGIN_Y - el.h, 0, Math.max(0, SLIDE_HEIGHT - el.h));
+  else if (alignment === "center") {
+    el.x = Math.round((SLIDE_WIDTH - el.w) / 2);
+    el.y = Math.round((SLIDE_HEIGHT - el.h) / 2);
+  }
+  return el.x !== prevX || el.y !== prevY;
 }
 
 export function pushDeckHistory(stack, deck, maxEntries = 40) {
@@ -518,6 +691,44 @@ export function moveDeckHistory(from, to, currentDeck) {
   if (!from.length) return null;
   pushDeckHistory(to, currentDeck);
   return normalizeDeck(JSON.parse(from.pop()));
+}
+
+/**
+ * Rich Undo/Redo history preserving active slide, selected element, and human-readable action label.
+ */
+export function pushHistoryState(stack, state, maxEntries = 60) {
+  const deckJson = JSON.stringify(state.deck);
+  const top = stack.at(-1);
+  if (top && top.deckJson === deckJson) return false;
+  stack.push({
+    deckJson,
+    activeSlideIndex: Number.isInteger(state.activeSlideIndex) ? state.activeSlideIndex : 0,
+    selectedElementId: state.selectedElementId || null,
+    label: String(state.label || "Thay đổi"),
+  });
+  while (stack.length > maxEntries) stack.shift();
+  return true;
+}
+
+export function stepHistoryState(from, to, currentState, maxEntries = 60) {
+  if (!from.length) return null;
+  const entry = from.pop();
+  pushHistoryState(to, {
+    deck: currentState.deck,
+    activeSlideIndex: currentState.activeSlideIndex,
+    selectedElementId: currentState.selectedElementId,
+    label: entry.label,
+  }, maxEntries);
+  const restoredDeck = normalizeDeck(JSON.parse(entry.deckJson));
+  const safeSlideIdx = clamp(entry.activeSlideIndex, 0, Math.max(0, restoredDeck.slides.length - 1));
+  const slide = restoredDeck.slides[safeSlideIdx];
+  const hasSelected = Boolean(entry.selectedElementId && slide?.elements?.some(e => e.id === entry.selectedElementId));
+  return {
+    deck: restoredDeck,
+    activeSlideIndex: safeSlideIdx,
+    selectedElementId: hasSelected ? entry.selectedElementId : null,
+    label: entry.label,
+  };
 }
 
 export function getSlideLabel(slide, index) {
@@ -578,7 +789,8 @@ export function exportStandaloneHtml(deck) {
   const slidesHtml = safeDeck.slides.map((s, idx) => {
     const bgStyle = s.bg ? `background:${escapeHtml(s.bg)}` : `background:${theme.bgGradient}`;
     const els = s.elements.map(el => renderElementMarkup(el, theme)).join("");
-    return `<section class="hd-slide${idx === 0 ? " active" : ""}" data-index="${idx}"><div class="hd-stage" style="${bgStyle}">${els}</div></section>`;
+    const trans = getEffectiveTransition(safeDeck, s);
+    return `<section class="hd-slide${idx === 0 ? " active" : ""}" data-index="${idx}" data-trans="${escapeHtml(trans)}"><div class="hd-stage" style="${bgStyle}">${els}</div></section>`;
   }).join("\n");
 
   return `<!doctype html>
@@ -589,33 +801,50 @@ export function exportStandaloneHtml(deck) {
 <title>${escapeHtml(safeDeck.title)} — HAI ĐẤT SLIDES</title>
 <style>
 *{box-sizing:border-box}html,body{margin:0;width:100%;height:100%;background:#0b1116;font-family:Inter,system-ui,-apple-system,"Segoe UI",sans-serif;overflow:hidden}
-.hd-wrap{position:fixed;inset:0;display:grid;place-items:center}
+.hd-wrap{position:fixed;inset:0;display:grid;place-items:center;perspective:1200px}
 .hd-slide{display:none;width:960px;height:540px;transform-origin:center center}
-.hd-slide.active{display:block;animation:${safeDeck.transition === "fade" ? "hdFade .28s ease" : safeDeck.transition === "slide" ? "hdSlide .28s ease" : safeDeck.transition === "zoom" ? "hdZoom .28s ease" : "none"}}
+.hd-slide.active{display:block}
+.hd-slide.active[data-trans="fade"]{animation:hdFade .32s ease}
+.hd-slide.active[data-trans="slide"]{animation:hdSlide .32s cubic-bezier(.2,.8,.2,1)}
+.hd-slide.active[data-trans="slide"].rev{animation:hdSlideRev .32s cubic-bezier(.2,.8,.2,1)}
+.hd-slide.active[data-trans="slide-up"]{animation:hdSlideUp .34s cubic-bezier(.2,.8,.2,1)}
+.hd-slide.active[data-trans="slide-up"].rev{animation:hdSlideDown .34s cubic-bezier(.2,.8,.2,1)}
+.hd-slide.active[data-trans="zoom"]{animation:hdZoom .32s cubic-bezier(.2,.8,.2,1)}
+.hd-slide.active[data-trans="flip"]{animation:hdFlip .42s cubic-bezier(.2,.8,.2,1)}
+.hd-slide.active[data-trans="wipe"]{animation:hdWipe .38s cubic-bezier(.2,.8,.2,1)}
 .hd-stage{position:relative;width:960px;height:540px;overflow:hidden;box-shadow:0 24px 64px rgba(0,0,0,.5)}
+.hd-progress{position:fixed;left:0;right:0;bottom:0;height:3px;background:rgba(255,255,255,.12);z-index:20}
+.hd-progress>i{display:block;height:100%;background:#6ee7b7;transition:width .25s ease}
 .hd-hud{position:fixed;bottom:14px;left:50%;transform:translateX(-50%);display:flex;align-items:center;gap:8px;padding:6px 12px;border-radius:999px;background:rgba(15,23,28,.78);color:#e7f1ec;font-size:13px;backdrop-filter:blur(6px)}
 .hd-hud button{border:1px solid rgba(255,255,255,.22);background:rgba(255,255,255,.1);color:#fff;border-radius:999px;padding:4px 12px;cursor:pointer;font:inherit}
 .hd-hud button:hover{background:rgba(255,255,255,.24)}
-@keyframes hdFade{from{opacity:.2}to{opacity:1}}
-@keyframes hdSlide{from{opacity:.3;translate:40px 0}to{opacity:1;translate:0 0}}
-@keyframes hdZoom{from{opacity:.3;scale:.96}to{opacity:1;scale:1}}
+@keyframes hdFade{from{opacity:.15}to{opacity:1}}
+@keyframes hdSlide{from{opacity:.3;translate:56px 0}to{opacity:1;translate:0 0}}
+@keyframes hdSlideRev{from{opacity:.3;translate:-56px 0}to{opacity:1;translate:0 0}}
+@keyframes hdSlideUp{from{opacity:.3;translate:0 44px}to{opacity:1;translate:0 0}}
+@keyframes hdSlideDown{from{opacity:.3;translate:0 -44px}to{opacity:1;translate:0 0}}
+@keyframes hdZoom{from{opacity:.25;scale:.94}to{opacity:1;scale:1}}
+@keyframes hdFlip{from{opacity:.2;rotate:y -28deg}to{opacity:1;rotate:y 0deg}}
+@keyframes hdWipe{from{clip-path:inset(0 100% 0 0)}to{clip-path:inset(0 0 0 0)}}
+@media(prefers-reduced-motion:reduce){.hd-slide.active{animation:none!important}}
 @media print{
   @page{size:254mm 142.875mm;margin:0}
   html,body{overflow:visible;background:#fff}
   .hd-wrap{position:static;display:block}
   .hd-slide{display:block!important;transform:none!important;page-break-after:always;break-after:page}
   .hd-stage{box-shadow:none}
-  .hd-hud{display:none!important}
+  .hd-hud,.hd-progress{display:none!important}
 }
 </style>
 </head>
 <body>
 <div class="hd-wrap">${slidesHtml}</div>
+<div class="hd-progress"><i id="prog" style="width:${Math.round(100 / Math.max(1, safeDeck.slides.length))}%"></i></div>
 <div class="hd-hud"><button id="prevBtn">← Trước</button><span id="counter">1 / ${safeDeck.slides.length}</span><button id="nextBtn">Sau →</button></div>
 <script>
 const slides=[...document.querySelectorAll('.hd-slide')];let i=0;
 function fit(){const s=Math.min(innerWidth/960,innerHeight/540);slides.forEach(el=>el.style.transform='scale('+s+')');}
-function show(n){i=Math.max(0,Math.min(slides.length-1,n));slides.forEach((el,idx)=>el.classList.toggle('active',idx===i));document.getElementById('counter').textContent=(i+1)+' / '+slides.length;}
+function show(n){const next=Math.max(0,Math.min(slides.length-1,n));const rev=next<i;i=next;slides.forEach((el,idx)=>{el.classList.toggle('rev',rev);el.classList.toggle('active',idx===i);});document.getElementById('counter').textContent=(i+1)+' / '+slides.length;document.getElementById('prog').style.width=((i+1)/slides.length*100)+'%';}
 document.getElementById('prevBtn').onclick=()=>show(i-1);
 document.getElementById('nextBtn').onclick=()=>show(i+1);
 window.addEventListener('resize',fit);
