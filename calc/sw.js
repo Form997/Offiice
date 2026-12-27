@@ -1,4 +1,4 @@
-const CACHE = 'haidat-calc-v7-xlsx-print';
+const CACHE = 'haidat-calc-v7-csv-records';
 const FILES = [
   './',
   './index.html',
