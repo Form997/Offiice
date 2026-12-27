@@ -64,27 +64,33 @@ function escapeHtml(str) {
 
 // ---------- RFC 4180 CSV Import & Export ----------
 function detectCsvDelimiter(text) {
-  const sample = text.split(/\r?\n/).filter(l => l.trim() !== "").slice(0, 8);
+  // Sample complete records. Punctuation inside a quoted note can span lines.
   const candidates = [",", ";", "\t"];
-  let best = ",";
-  let bestScore = -1;
-  for (const delim of candidates) {
-    let counts = [];
-    for (const line of sample) {
-      let inQ = false, c = 0;
-      for (let i = 0; i < line.length; i++) {
-        const ch = line[i];
-        if (ch === '"') { inQ = !inQ; continue; }
-        if (!inQ && ch === delim) c++;
-      }
-      counts.push(c);
+  const samples = [];
+  let counts = [0, 0, 0], quoted = false, hasContent = false;
+  for (let i = 0; i <= text.length && samples.length < 8; i++) {
+    const ch = text[i];
+    if (ch === '"') {
+      hasContent = true;
+      if (quoted && text[i + 1] === '"') i++;
+      else quoted = !quoted;
+    } else if (!quoted && (ch === "\n" || ch === "\r" || i === text.length)) {
+      if (hasContent) samples.push(counts);
+      counts = [0, 0, 0];
+      hasContent = false;
+    } else if (!quoted) {
+      const index = candidates.indexOf(ch);
+      if (index >= 0) counts[index]++;
+      if (ch.trim() || index >= 0) hasContent = true;
     }
-    const total = counts.reduce((a, b) => a + b, 0);
-    if (total === 0) continue;
-    const consistent = counts.every(c => c === counts[0]) ? 1.5 : 1;
-    const score = total * consistent;
-    if (score > bestScore) { bestScore = score; best = delim; }
   }
+  let best = ",", score = 0;
+  candidates.forEach((delimiter, i) => {
+    const widths = samples.map(row => row[i]);
+    const total = widths.reduce((a, b) => a + b, 0);
+    const weight = widths.every(n => n === widths[0]) ? 1.5 : 1;
+    if (total * weight > score) { score = total * weight; best = delimiter; }
+  });
   return best;
 }
 
@@ -122,6 +128,7 @@ export function parseCsv(rawText, options = {}) {
       field += ch;
     }
   }
+  if (inQuotes) throw new SyntaxError("Tệp CSV còn thiếu dấu ngoặc kép đóng.");
   if (field !== "" || row.length > 0) {
     row.push(field);
     rows.push(row);
@@ -146,8 +153,11 @@ export function parseCsv(rawText, options = {}) {
 export function serializeCsv(cells = {}, displayFn = null, options = {}) {
   const delimiter = options.delimiter || ",";
   const used = Object.keys(cells).map(parseAddr).filter(Boolean);
-  const maxR = Math.max(1, ...used.map(x => x.r));
-  const maxC = Math.max(1, ...used.map(x => x.c));
+  let maxR = 1, maxC = 1;
+  for (const cell of used) {
+    maxR = Math.max(maxR, cell.r);
+    maxC = Math.max(maxC, cell.c);
+  }
   const lines = [];
   for (let r = 1; r <= maxR; r++) {
     const row = [];
